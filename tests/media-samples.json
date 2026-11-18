@@ -1,0 +1,11 @@
+[
+  { "name": "AVI_MPEG4.avi", "url": "https://fate-suite.ffmpeg.org/mpeg4/packed_bframes.avi" },
+  { "name": "AVI_ADPCM.avi", "url": "https://samples.ffmpeg.org/avi/imaadpcm.avi" },
+  { "name": "AVI_MJPEG.avi", "url": "https://samples.ffmpeg.org/archive/video/mjpeg/avi%2Bmjpeg%2Bpcm_u8%2B%2Bpcm-audio-bug-r14692.avi" },
+  { "name": "WMV9.wmv", "url": "https://samples.ffmpeg.org/V-codecs/WMV9/nokia_n90.wmv" },
+  { "name": "MPEG2.mpg", "url": "https://samples.ffmpeg.org/MPEG2/mm-short.mpg" },
+  { "name": "FLV_H264.flv", "url": "https://samples.ffmpeg.org/FLV/Enigma_Principles_of_Lust-part.flv" },
+  { "name": "VP9.webm", "url": "https://fate-suite.ffmpeg.org/vp9-test-vectors/vp90-2-00-quantizer-00.webm" },
+  { "name": "THEORA.ogv", "url": "https://samples.ffmpeg.org/ogg/Theora/theora-a4_v6-k250-s0.ogg" },
+  { "name": "H264.mp4", "url": "https://fate-suite.ffmpeg.org/h264/h264_3bf_nopyramid_nobsrestriction.mp4" }
+]

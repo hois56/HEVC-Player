@@ -1,0 +1,7 @@
+[
+  ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".divx", ".xvid",
+  ".wmv", ".asf", ".mpg", ".mpeg", ".mpe", ".m1v", ".m2v",
+  ".vob", ".vro", ".ts", ".m2t", ".mts", ".m2ts", ".webm",
+  ".flv", ".f4v", ".3gp", ".3g2", ".ogv", ".ogg", ".ogm",
+  ".rm", ".rmvb", ".dv", ".mxf", ".hevc", ".h265", ".h264", ".264"
+]
