@@ -5,12 +5,15 @@ $product = 'HEVCPlayer'
 $appName = 'HEVC 플레이어'
 if (-not $SkipPublish) { & (Join-Path $projectRoot 'build.ps1') }
 $manifest = Get-Content -LiteralPath (Join-Path $projectRoot 'Cargo.toml') -Raw
-$version = [version]([regex]::Match($manifest, '(?m)^version\s*=\s*"([\d.]+)"').Groups[1].Value)
-$appVersion = if ($version.Build -eq 0) { $version.ToString(2) } else { $version.ToString(3) }
+$match = [regex]::Match($manifest, '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)(?:-beta\.([1-9]\d*))?"')
+if (!$match.Success) { throw 'Expected a release or beta version in Cargo.toml' }
+$version = [version]$match.Groups[1].Value
+$beta = [int]$match.Groups[2].Value
+$appVersion = if ($beta) { "$($version.ToString(3))b$beta" } elseif ($version.Build -eq 0) { $version.ToString(2) } else { $version.ToString(3) }
 $appId = $product
 $payloadRoot = Join-Path $projectRoot "target\publish\$product"
 $playerExe = Join-Path $payloadRoot "$product.exe"
-$fileVersion = ($version.ToString(3) + '.0')
+$fileVersion = "$($version.ToString(3)).$beta"
 $playerInfo = (Get-Item -LiteralPath $playerExe).VersionInfo
 if ($playerInfo.ProductVersion -ne $appVersion -or [version]$playerInfo.FileVersion -ne [version]$fileVersion) { throw 'Published player version differs from the project. Publish again.' }
 if (-not (Test-Path -LiteralPath (Join-Path $payloadRoot 'libvlc\win-x64\plugins\plugins.dat'))) { throw 'Published decoder index is missing.' }
@@ -21,7 +24,13 @@ if (-not $NsisPath) {
     if (-not (Test-Path -LiteralPath $NsisPath)) {
         $archive = Join-Path $projectRoot '.tools\nsis-3.13.zip'
         $url = 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip'
-        Invoke-WebRequest -Uri $url -OutFile $archive
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $archive
+        } catch {
+            # Some SourceForge redirects go to an interactive challenge page.
+            # Use the same archive from a mirror, with the same pinned digest.
+            Invoke-WebRequest -Uri ($url.Replace('downloads.sourceforge.net','phoenixnap.dl.sourceforge.net')) -OutFile $archive
+        }
         $bytes = [IO.File]::ReadAllBytes($archive)
         if ($bytes[0] -ne 0x50 -or $bytes[1] -ne 0x4b) {
             $html = [Text.Encoding]::UTF8.GetString($bytes)

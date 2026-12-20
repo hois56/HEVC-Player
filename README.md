@@ -1,10 +1,30 @@
-# HEVC 플레이어 V1.0
+# HEVC 플레이어 V1.1.1
 
 Windows 10·11 64비트에서 동영상을 재생하고 컷 편집할 수 있습니다. HEVC 재생 코덱은 플레이어에 포함되어 있습니다.
 
-[V1.0 설치 파일 다운로드](https://github.com/hois56/HEVC-Player/releases/download/v1.0/HEVCPlayer-Setup-1.0-x64.exe) · [무설치 ZIP 다운로드](https://github.com/hois56/HEVC-Player/releases/download/v1.0/HEVCPlayer-1.0-x64.zip)
+[GitHub 공개 배포본](https://github.com/hois56/HEVC-Player/releases/latest)
 
-`HEVCPlayer-Setup-1.0-x64.exe`로 설치한 뒤 시작 메뉴에서 **HEVC 플레이어**를 여세요. 설치 마지막 화면에서 **기본 동영상 앱으로 설정 (설정 열기)**을 선택하면 Windows 기본 앱 설정이 열립니다. 무설치판은 `HEVCPlayer-1.0-x64.zip`의 압축을 풀고 `HEVCPlayer.exe`를 실행하세요.
+`HEVCPlayer-Setup-1.1.1-x64.exe`로 설치한 뒤 시작 메뉴에서 **HEVC 플레이어**를 여세요. 설치 마지막 화면에서 **기본 동영상 앱으로 설정 (설정 열기)**을 선택하면 Windows 기본 앱 설정이 열립니다. 무설치판은 `HEVCPlayer-1.1.1-x64.zip`의 압축을 풀고 `HEVCPlayer.exe`를 실행하세요.
+
+## V1.1.1 변경 사항
+
+- 영상이 끝난 뒤 되감거나 재생바를 옮기면 선택한 위치에서 바로 재생됩니다.
+- 오른쪽 위 **?** 버튼이나 F1로 도움말을 열면 첫 줄에서 현재 실행 중인 버전을 확인할 수 있습니다.
+
+## V1.1 변경 사항
+
+- 재생 엔진과 화면을 함께 준비하고, 로컬 MP4·MOV·M4V 중 Full HD 이하 SDR 영상은 재생 준비 중에 첫 장면을 먼저 보여 줍니다.
+- 일시정지와 재개 시 불필요한 재생 명령을 줄이고, 빠르게 연속 이동하면 마지막으로 선택한 위치를 반영합니다.
+- 세로 영상을 재생하거나 전체 화면을 전환할 때 양옆 여백이 부분적으로 회색이 되는 문제를 수정했습니다.
+- 설치판에서 새 버전을 자동으로 받아 종료할 때 기존 경로에 설치합니다.
+
+## 자동 업데이트
+
+V1.1부터 설치판은 실행 후 백그라운드에서 GitHub의 최신 정식 버전을 확인합니다. 최신 상태를 확인한 뒤에는 6시간 동안 재확인을 생략합니다. 다운로드와 검증이 끝나면 창 제목에 새 버전과 종료 시 설치 안내가 표시됩니다. 열어 둔 플레이어 창을 모두 닫으면 다음 실행부터 새 버전이 적용됩니다. 기존 바로가기와 기본 앱 연결은 유지됩니다.
+
+인터넷 연결이 끊기거나 설치 파일 검증에 실패하면 현재 버전을 유지하고 다음 실행 때 다시 확인합니다. 무설치판은 자동 설치하지 않습니다.
+
+## 재생과 편집
 
 **파일 열기** 또는 파일 드롭으로 영상을 재생합니다. Space로 재생·일시정지, F11로 전체화면을 전환합니다. 영상 위 휠은 음량을 5%씩 조절합니다. 하단 속도와 이동 값은 클릭해서 입력하거나 휠로 0.1씩 조절할 수 있습니다. 좌우 화살표는 기본 5초, Ctrl과 함께 누르면 1초씩 이동합니다.
 
@@ -18,11 +38,14 @@ Windows 10·11 64비트에서 동영상을 재생하고 컷 편집할 수 있습
 
 Windows x64에서 Rust 도구 체인과 Windows 리소스 컴파일러가 필요합니다. MSVC 도구 체인은 Visual Studio의 x64 개발자 PowerShell에서 빌드할 수 있습니다.
 
-저장소를 처음 복제했다면 위의 V1.0 무설치 ZIP을 풀고, 그 안의 `HEVCPlayer/libvlc`와 `HEVCPlayer/ffmpeg` 폴더를 프로젝트 루트의 `runtime` 아래에 복사하세요. 복사 후 `runtime/libvlc/win-x64/libvlc.dll`과 `runtime/ffmpeg/ffmpeg.exe`가 있어야 합니다. 이후 다음 명령을 프로젝트 루트에서 실행하세요.
+저장소를 처음 복제했다면 [V1.0 무설치 ZIP](https://github.com/hois56/HEVC-Player/releases/download/v1.0/HEVCPlayer-1.0-x64.zip)을 풀고, 그 안의 `HEVCPlayer/libvlc`와 `HEVCPlayer/ffmpeg` 폴더를 프로젝트 루트의 `runtime` 아래에 복사하세요. 복사 후 `runtime/libvlc/win-x64/libvlc.dll`과 `runtime/ffmpeg/ffmpeg.exe`가 있어야 합니다. 이후 다음 명령을 프로젝트 루트에서 실행하세요.
 
 - `./build.ps1 -Zip`으로 실행 파일과 휴대용 ZIP을 만듭니다.
 - `./verify.ps1`은 테스트 영상을 준비하고 재생·편집·내보내기를 검증합니다.
 - `./build-installer.ps1`으로 설치 파일을 만듭니다. 실행 파일을 이미 빌드했다면 `-SkipPublish`를 사용할 수 있습니다.
-- `./verify-installer.ps1 -Isolated`로 별도 테스트 설치의 재생, 파일 연결 등록, 제거를 검증합니다.
+- `./verify-installer.ps1 -Isolated`로 별도 테스트 설치의 재생, 파일 연결 등록, 자동 업데이트, 제거를 검증합니다.
+- `./tools/measure-playback.ps1`은 세로형 HEVC 시험 영상에서 첫 화면, 재개, 5초 이동까지 걸린 시간과 여백 색상을 측정합니다. 측정 중에는 데스크톱 잠금을 해제하고 시험 창을 가리지 마세요.
 
 배포 파일과 SHA-256 체크섬은 `artifacts`에 생성됩니다. 빌드 중간 파일은 `target`, 설치 검사 결과는 `test-results`에 생성됩니다.
+
+자동 업데이트용 정식 릴리스는 `hois56/HEVC-Player`에 `v1.2` 또는 `v1.2.1` 형식의 태그로 게시하고 최신 릴리스로 지정합니다. 태그에서 v를 뺀 버전과 설치 파일의 버전이 일치해야 합니다. 예를 들어 `v1.2`의 설치 파일은 `HEVCPlayer-Setup-1.2-x64.exe`입니다. GitHub에서 제공하는 설치 파일 크기와 SHA-256 digest가 일치해야 자동 설치됩니다.

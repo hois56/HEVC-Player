@@ -162,7 +162,7 @@ pub struct Window {
     pub dpi: i32,
     old: WINDOWPLACEMENT,
     last_video: Option<(Rect, bool, i32, i32)>,
-    fast_timer: bool,
+    timer_ms: u32,
     gdiplus: usize,
     ui_fonts: [HANDLE; 2],
 }
@@ -216,11 +216,24 @@ impl Window {
             (&dark as *const i32).cast(),
             4,
         );
+        // SS_BLACKRECT uses the theme's dark shadow (often #696969). Paint the
+        // exposed margin ourselves and never erase VLC's Direct3D child.
+        let video_class = wide("HEVCPlayer.Video");
+        let video_wc = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: inst,
+            hbrBackground: GetStockObject(BLACK_BRUSH),
+            lpszClassName: video_class.as_ptr(),
+            ..zeroed()
+        };
+        if RegisterClassW(&video_wc) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
         let video = CreateWindowExW(
             0,
-            wide("STATIC").as_ptr(),
+            video_class.as_ptr(),
             null(),
-            WS_CHILD | WS_DISABLED | 0x04, /* SS_BLACKRECT */
+            WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN,
             0,
             0,
             1,
@@ -234,17 +247,29 @@ impl Window {
             return Err(std::io::Error::last_os_error().to_string());
         }
         DragAcceptFiles(hwnd, 1);
-        SetTimer(hwnd, 1, 30, None);
+        SetTimer(hwnd, 1, 15, None);
         let mut old: WINDOWPLACEMENT = zeroed();
         old.length = size_of::<WINDOWPLACEMENT>() as u32;
+        Ok(Self {
+            hwnd,
+            video,
+            dpi,
+            old,
+            last_video: None,
+            timer_ms: 15,
+            gdiplus: 0,
+            ui_fonts: [null_mut(); 2],
+        })
+    }
+    // Run font registration concurrently with loading the decoder.
+    pub unsafe fn prepare_graphics(&mut self) {
         use windows_sys::Win32::Graphics::GdiPlus as gp;
-        let mut gdiplus = 0;
         let input = gp::GdiplusStartupInput {
             GdiplusVersion: 1,
             ..Default::default()
         };
-        gp::GdiplusStartup(&mut gdiplus, &input, null_mut());
-        let ui_fonts = [
+        gp::GdiplusStartup(&mut self.gdiplus, &input, null_mut());
+        self.ui_fonts = [
             include_bytes!("../assets/fonts/Pretendard-Regular.otf").as_slice(),
             include_bytes!("../assets/fonts/Pretendard-SemiBold.otf").as_slice(),
         ]
@@ -257,16 +282,14 @@ impl Window {
                 &raw mut count,
             )
         });
-        Ok(Self {
-            hwnd,
-            video,
-            dpi,
-            old,
-            last_video: None,
-            fast_timer: false,
-            gdiplus,
-            ui_fonts,
-        })
+    }
+    pub fn update_notice(&self, version: &str) {
+        let title = wide(&format!(
+            "HEVC 플레이어   ·   새 버전 {version} 준비 완료  —  종료 시 자동 설치"
+        ));
+        unsafe {
+            SetWindowTextW(self.hwnd, title.as_ptr());
+        }
     }
     pub fn show(&self) {
         unsafe {
@@ -285,12 +308,12 @@ impl Window {
     pub fn logical(&self, px: i32) -> i32 {
         (px as f64 * 96. / self.dpi.max(1) as f64).round() as i32
     }
-    pub fn playback_timer(&mut self, fast: bool) {
-        if fast != self.fast_timer {
+    pub fn playback_timer(&mut self, ms: u32) {
+        if ms != self.timer_ms {
             unsafe {
-                SetTimer(self.hwnd, 1, if fast { 15 } else { 30 }, None);
+                SetTimer(self.hwnd, 1, ms, None);
             }
-            self.fast_timer = fast;
+            self.timer_ms = ms;
         }
     }
     pub fn place(&mut self, mut r: Rect, visible: bool, covered: i32, keep_live: bool) {
@@ -306,10 +329,12 @@ impl Window {
         }
         let previous_cover = self.last_video.map(|v| v.3).unwrap_or(0);
         self.last_video = Some((r, visible, self.dpi, covered));
-        let px = |n| n * self.dpi / 96;
+        let px = |n: i32| (n as f64 * self.dpi as f64 / 96.).round() as i32;
+        let width = px(r.x + r.w) - px(r.x);
+        let height = px(r.y + r.h) - px(r.y);
         unsafe {
             if covered > 0 {
-                let region = CreateRectRgn(0, 0, px(r.w), px((r.h - covered).max(0)));
+                let region = CreateRectRgn(0, 0, width, (px(r.y + r.h - covered) - px(r.y)).max(0));
                 if SetWindowRgn(self.video, region, 1) == 0 {
                     DeleteObject(region);
                 }
@@ -321,8 +346,8 @@ impl Window {
                 null_mut(),
                 px(r.x),
                 px(r.y),
-                px(r.w),
-                px(r.h),
+                width,
+                height,
                 SWP_NOZORDER
                     | SWP_NOACTIVATE
                     | if visible {
@@ -331,6 +356,9 @@ impl Window {
                         SWP_HIDEWINDOW
                     },
             );
+            if visible {
+                InvalidateRect(self.video, null(), 1);
+            }
         }
     }
     pub fn fullscreen(&mut self, on: bool) {

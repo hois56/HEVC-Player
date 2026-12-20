@@ -88,11 +88,7 @@ fn until(app: &mut App, what: &str, mut ok: impl FnMut(&App) -> bool) {
 fn native_player_and_editor() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let base = repo.join("target/publish/HEVCPlayer");
-    let mut app = App::new(
-        unsafe { Window::create().unwrap() },
-        base.clone(),
-        Some(repo.join(".tools/samples/HEVC_4K.mkv")),
-    );
+    let mut app = App::new(base.clone(), Some(repo.join(".tools/samples/HEVC_4K.mkv"))).unwrap();
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
         ShowWindow(app.win.hwnd, SW_SHOWNOACTIVATE);
@@ -102,6 +98,7 @@ fn native_player_and_editor() {
             .as_ref()
             .is_some_and(|e| e.has_video() && e.time() > 100_000)
     });
+    check_player_transport(&mut app);
     check_fullscreen_controls(&mut app);
     app.key(69, true, false);
     until(&mut app, "editor frames and thumbnails", |a| {
@@ -188,6 +185,66 @@ fn native_player_and_editor() {
     unsafe {
         DestroyWindow(app.win.hwnd);
     }
+}
+
+fn check_player_transport(app: &mut App) {
+    app.toggle();
+    until(app, "pause", |a| a.engine.as_ref().unwrap().state() == 4);
+    let first = 600_000;
+    app.seek(first, true);
+    app.seek(first, true); // Press and release at the same position.
+    assert!(app.pending_seek.is_none());
+    for t in [2_000_000, 1_000_000, 1_500_000] {
+        app.seek(t, true);
+    }
+    assert_eq!(app.cursor, 1_500_000);
+    assert_eq!(app.sent_seek, Some(first));
+    until(app, "final paused seek wins", |a| {
+        a.pending_seek.is_none()
+            && a.sent_seek == Some(1_500_000)
+            && a.engine.as_ref().unwrap().time().abs_diff(1_500_000) < 150_000
+    });
+    assert!(!app.playing);
+    app.toggle();
+    until(app, "resume from paused seek", |a| {
+        a.playing && a.cursor > 1_700_000
+    });
+    for drag in [false, true] {
+        app.seek(app.duration - 900_000, true);
+        until(app, "natural EOF", |a| {
+            !a.playing && a.engine.as_ref().unwrap().state() == 6
+        });
+        if drag {
+            app.draw();
+            let bar = app.seekbar;
+            let dpi = app.win.dpi;
+            let px = |n: i32| (n as f64 * dpi as f64 / 96.).round() as i32;
+            let y = px(bar.y + bar.h / 2);
+            let x = px(bar.x + bar.w / 4);
+            app.handle(Event::Down(px(bar.x + bar.w / 2), y));
+            app.handle(Event::Move(x, y));
+            app.handle(Event::Up(x, y));
+            assert!(app.cursor.abs_diff(app.duration / 4) < (app.duration / 50) as u64);
+        } else {
+            app.action(Act::Back);
+        }
+        let at = app.cursor;
+        until(app, "motion after EOF seek", |a| {
+            let e = a.engine.as_ref().unwrap();
+            a.playing && a.restart.is_none() && e.has_video() && e.state() == 3
+                && e.time() > at + 200_000 && e.time() < at + 2_000_000
+        });
+    }
+    app.key(VK_LEFT as u32, true, false);
+    let target = app.cursor;
+    until(app, "rewind while playing", |a| {
+        a.engine.as_ref().unwrap().time().abs_diff(target) < 200_000
+    });
+    app.toggle();
+    app.toggle();
+    until(app, "rapid pause and resume", |a| {
+        a.engine.as_ref().unwrap().state() == 3 && a.cursor > target + 300_000
+    });
 }
 
 fn check_filmstrip_refresh(app: &mut App) {

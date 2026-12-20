@@ -68,9 +68,10 @@ impl Engine {
         let args: Vec<_> = args.iter().map(|x| x.as_ptr()).collect();
         unsafe {
             let cached = dir.join("plugins/plugins.dat").is_file();
-            let mut instance = (api.new)(if cached { 6 } else { 5 }, args.as_ptr());
+            let common = args.len() as i32 - 1;
+            let mut instance = (api.new)(common + i32::from(cached), args.as_ptr());
             if instance.is_null() && cached {
-                instance = (api.new)(5, args.as_ptr());
+                instance = (api.new)(common, args.as_ptr());
             }
             if instance.is_null() {
                 return Err("재생 엔진을 시작할 수 없습니다.".into());
@@ -109,6 +110,11 @@ impl Engine {
             }
             if software {
                 (self.api.media_add_option)(media, c":avcodec-hw=none".as_ptr());
+            } else if range.is_none() && !path.to_string_lossy().starts_with(r"\\") {
+                // Limit frames queued ahead for interactive local playback.
+                // Preserve VLC's defaults for clip editing and fallback decoding.
+                (self.api.media_add_option)(media, c":avcodec-threads=4".as_ptr());
+                (self.api.media_add_option)(media, c":file-caching=500".as_ptr());
             }
             if let Some(clip) = range {
                 (self.api.media_add_option)(media, c":no-input-fast-seek".as_ptr());
@@ -126,11 +132,7 @@ impl Engine {
         }
         Ok(())
     }
-    pub fn play(&self) {
-        unsafe {
-            (self.api.media_player_play)(self.player);
-        }
-    }
+
     pub fn pause(&self, value: bool) {
         unsafe { (self.api.media_player_set_pause)(self.player, value as i32) }
     }

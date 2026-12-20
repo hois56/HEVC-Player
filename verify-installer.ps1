@@ -95,6 +95,32 @@ try {
     Assert-Check ($settingsShortcut.Arguments -eq $settingsUri) 'Default-app settings link uses the registered player name'
     $expectedVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
     Assert-Check ((Read-RegistryValue $uninstallKey 'DisplayVersion') -eq $expectedVersion) 'Windows installed-app entry has the correct version'
+    if ($Isolated) {
+        # Only the isolated test identity is changed. The application must
+        # stay untouched until the last instance releases its executable.
+        $same = Start-Process -FilePath $InstallerPath -ArgumentList '/S /UPDATE' -WindowStyle Hidden -PassThru -Wait
+        Assert-Check ($same.ExitCode -eq 3) 'Auto-update skips the installed version'
+        if ($expectedVersion -match '^(.+)b\d+$') {
+            Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Matches[1]
+            $beta = Start-Process -FilePath $InstallerPath -ArgumentList '/S /UPDATE' -WindowStyle Hidden -PassThru -Wait
+            Assert-Check ($beta.ExitCode -eq 3) 'A beta cannot replace the final release with the same base version'
+        }
+        Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '999.0'
+        $older = Start-Process -FilePath $InstallerPath -ArgumentList '/S /UPDATE' -WindowStyle Hidden -PassThru -Wait
+        Assert-Check ($older.ExitCode -eq 3) 'Auto-update cannot downgrade the player'
+        Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '0.1'
+        $held = [IO.File]::OpenRead($exe)
+        try {
+            $upgrade = Start-Process -FilePath $InstallerPath -ArgumentList '/S /UPDATE' -WindowStyle Hidden -PassThru
+            Assert-Check (!$upgrade.WaitForExit(1200)) 'Update waits while the installed executable is in use'
+        } finally { $held.Dispose() }
+        Assert-Check ($upgrade.WaitForExit(30000) -and $upgrade.ExitCode -eq 0) 'Silent auto-update completes after release'
+        Assert-Check ((Read-RegistryValue $uninstallKey 'DisplayVersion') -eq $expectedVersion -and
+            (Read-RegistryValue $appKey 'InstallLocation') -eq $installDirectory -and
+            (Read-RegistryValue "HKCU:\Software\Classes\$appId.Video\shell\open\command" '') -eq $openCommand -and
+            ($shell.CreateShortcut((Join-Path $startMenu ($appName + '.lnk')))).TargetPath -eq $exe -and
+            (Get-FileHash $exe).Hash -eq (Get-FileHash (Join-Path $source "$product.exe")).Hash) 'Auto-update preserves the install path, shortcut and file association'
+    }
     $after = Get-DefaultSnapshot
     Assert-Check (@($extensions | Where-Object { $before[$_] -ne $after[$_] }).Count -eq 0) 'Installation preserves the current default video applications'
 
@@ -114,6 +140,9 @@ try {
             if (!$ready) { Start-Sleep -Milliseconds 60 }
         } while (!$ready -and !$player.HasExited -and $watch.Elapsed.TotalSeconds -lt 15)
         Assert-Check $ready 'Installed player opens the HEVC sample with its bundled decoder'
+        $help = [PlayerWindowProbe]::ReadHelp($window,$false)
+        Assert-Check (($help -split '\r?\n')[0] -eq "현재 버전  V$expectedVersion" -and $help.Contains('Ctrl+S')) 'Help button shows the installed version above the shortcuts'
+        Assert-Check ([PlayerWindowProbe]::ReadHelp($window,$true) -eq $help) 'F1 shows the same help and version'
         Assert-Check ([PlayerWindowProbe]::PostMessage($window, 0x10, 0, 0)) 'Close request delivered to the player window'
         Assert-Check ($player.WaitForExit(8000)) 'Installed player exits after closing'
         Assert-Check ($player.ExitCode -eq 0) "Installed player closes cleanly (exit $($player.ExitCode))"

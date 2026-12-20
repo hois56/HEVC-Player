@@ -99,6 +99,8 @@ enum Drag {
     Media,
 }
 enum Msg {
+    OpeningPicture(u64, Option<Picture>),
+    Update(crate::update::Ready),
     Engine(Result<Engine, String>),
     Meta(u64, Result<Source, String>),
     Frames(u64, Result<Vec<i64>, String>),
@@ -232,6 +234,7 @@ pub struct App {
     rx: Receiver<Msg>,
     tx: MediaSender,
     engine: Option<Engine>,
+    update: Option<crate::update::Ready>,
     path: Option<PathBuf>,
     software: bool,
     edit: bool,
@@ -246,6 +249,8 @@ pub struct App {
     activity: Instant,
     last_draw: Instant,
     last_seek: Instant,
+    pending_seek: Option<Instant>,
+    sent_seek: Option<i64>,
     dirty: bool,
     closing: bool,
     status: String,
@@ -274,6 +279,9 @@ pub struct App {
     edit_finished: bool,
     bounded_input: bool,
     native_video: bool,
+    opening_job: Option<Arc<Job>>,
+    opening_picture: Option<Picture>,
+    opening_handoff: Option<Instant>,
     preview: Option<Arc<Picture>>,
     preview_time: i64,
     preview_job: Option<PreviewJob>,
@@ -299,27 +307,35 @@ pub struct App {
     scroll: Rect,
 }
 impl App {
-    pub fn new(win: Window, base: PathBuf, path: Option<PathBuf>) -> Self {
+    pub fn new(base: PathBuf, path: Option<PathBuf>) -> Result<Self, String> {
+        // Load VLC and its plugin index while the main thread creates the
+        // native windows. Only the UI thread attaches and controls the player.
+        let (handoff, host) = mpsc::channel::<MediaSender>();
+        let b = base.clone();
+        spawn(move || {
+            let engine = Engine::new(&b);
+            if let Ok(s) = host.recv() {
+                let _ = s.send(Msg::Engine(engine));
+            }
+        });
+        let win = unsafe { Window::create()? };
         let (tx, rx) = mpsc::channel();
         let tx = MediaSender {
             tx,
             hwnd: win.hwnd as usize,
             pending: Arc::new(AtomicBool::new(false)),
         };
-        let b = base.clone();
-        let s = tx.clone();
-        spawn(move || {
-            let _ = s.send(Msg::Engine(Engine::new(&b)));
-        });
+        let _ = handoff.send(tx.clone());
         let now = Instant::now();
         let (rate, jump) = read_prefs();
-        Self {
+        let mut app = Self {
             win,
             canvas: None,
             base,
             rx,
             tx,
             engine: None,
+            update: None,
             path,
             software: false,
             edit: false,
@@ -334,6 +350,8 @@ impl App {
             activity: now,
             last_draw: now,
             last_seek: now - Duration::from_secs(1),
+            pending_seek: None,
+            sent_seek: None,
             dirty: true,
             closing: false,
             status: String::new(),
@@ -360,6 +378,9 @@ impl App {
             edit_finished: false,
             bounded_input: false,
             native_video: false,
+            opening_job: None,
+            opening_picture: None,
+            opening_handoff: None,
             preview: None,
             preview_time: 0,
             preview_job: None,
@@ -383,7 +404,12 @@ impl App {
             video: Rect::default(),
             seekbar: Rect::default(),
             scroll: Rect::default(),
-        }
+        };
+        // A ready engine can start reading the file during font registration.
+        app.prepare_opening_picture();
+        app.receive();
+        unsafe { app.win.prepare_graphics() };
+        Ok(app)
     }
     fn apply_audio(&self) {
         if let Some(e) = &self.engine {
@@ -391,7 +417,56 @@ impl App {
             e.rate(self.rate);
         }
     }
+    fn apply_volume(&self) {
+        if let Some(e) = &self.engine {
+            e.volume(self.volume);
+        }
+    }
+    fn clear_opening_picture(&mut self) {
+        self.opening_picture = None;
+        self.opening_handoff = None;
+        if let Some(job) = self.opening_job.take() {
+            job.cancel();
+        }
+    }
+    fn prepare_opening_picture(&mut self) {
+        self.clear_opening_picture();
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let ext = path.extension().unwrap_or_default().to_string_lossy();
+        if self.edit
+            || path.to_string_lossy().starts_with(r"\\")
+            || !matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v")
+        {
+            return;
+        }
+        let Ok(job) = Job::new() else { return };
+        let job = Arc::new(job);
+        self.opening_job = Some(job.clone());
+        let tools = self.base.join("ffmpeg");
+        let (w, h) = self.win.size();
+        let h = h - if self.full { 0 } else { 36 + view::FOOT };
+        let scale = (1080.0 / w.max(1) as f64)
+            .min(720.0 / h.max(1) as f64)
+            .min(1.);
+        let (w, h) = (
+            ((w as f64 * scale) as i32).max(2) & !1,
+            ((h as f64 * scale) as i32).max(2) & !1,
+        );
+        let (tx, generation) = (self.tx.clone(), self.generation);
+        spawn(move || {
+            let picture = Source::opening_picture(&path, &tools, w, h, &job);
+            let _ = tx.send(Msg::OpeningPicture(generation, picture));
+        });
+    }
     fn start_file(&mut self) {
+        self.pending_seek = None;
+        self.sent_seek = None;
+        self.playback_clock = None;
+        self.native_video = false;
+        self.playing = false;
+        self.win.playback_timer(15);
         self.bounded_input = false;
         self.edit_run = None;
         self.edit_finished = false;
@@ -454,6 +529,7 @@ impl App {
         self.trim = None;
         self.typing = None;
         self.restart = None;
+        self.prepare_opening_picture();
         self.start_file();
         if self.edit {
             self.load_editor();
@@ -491,6 +567,19 @@ impl App {
         self.tx.pending.store(false, Ordering::Release);
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Msg::OpeningPicture(g, picture) if g == self.generation => {
+                    if self.opening_job.take().is_some()
+                        && !self.edit
+                        && !self.native_video
+                        && self.status.is_empty()
+                    {
+                        self.opening_picture = picture;
+                    }
+                }
+                Msg::Update(update) => {
+                    self.win.update_notice(&update.version);
+                    self.update = Some(update);
+                }
                 Msg::Engine(r) => match r {
                     Ok(e) => {
                         e.attach(self.win.video);
@@ -630,7 +719,9 @@ impl App {
         nearest(&self.frames, t.clamp(0, self.duration.max(0)))
     }
     fn seek(&mut self, t: i64, finalize: bool) {
+        self.clear_opening_picture();
         let previous = self.cursor;
+        self.playback_clock = None;
         self.pointer_time = None;
         self.cursor = if self.edit && finalize {
             self.snap(t)
@@ -650,33 +741,71 @@ impl App {
             self.playing = false;
             self.scrub_backwards = self.cursor < previous && previous - self.cursor < 500_000;
             self.request_scrub_frame(finalize);
-        } else if let Some((target, _)) = &mut self.restart {
-            *target = self.cursor;
+        } else {
+            self.queue_seek(finalize);
+            self.dirty = true;
+            return;
         }
         if let Some(e) = &self.engine {
-            if self.edit {
-                self.playing = false;
-                if e.state() == 3 && self.restart.is_none() {
-                    e.pause(true);
-                }
+            if e.state() == 3 && self.restart.is_none() {
+                e.pause(true);
             }
             if self.restart.is_none()
-                && (!self.edit || (!self.bounded_input && self.preview.is_none()))
+                && !self.bounded_input
+                && self.preview.is_none()
                 && (finalize || self.last_seek.elapsed() >= Duration::from_millis(55))
+                && !matches!(e.state(), 5 | 6)
             {
-                if matches!(e.state(), 5 | 6) {
-                    if !self.edit {
-                        e.play();
-                        self.restart = Some((self.cursor, !self.playing));
-                    }
-                } else {
-                    e.seek(self.cursor);
-                }
+                e.seek(self.cursor);
                 self.last_seek = Instant::now();
                 self.native_grace = Instant::now() + Duration::from_millis(220);
             }
         }
         self.dirty = true;
+    }
+    // The first jump is immediate. Coalesce key repeat and drag events instead
+    // of repeatedly flushing the decoder before it can display a frame.
+    fn queue_seek(&mut self, finalize: bool) {
+        if let Some((target, _)) = &mut self.restart {
+            *target = self.cursor;
+            return;
+        }
+        let now = Instant::now();
+        if self.sent_seek == Some(self.cursor) && now < self.native_grace {
+            self.pending_seek = None;
+            return;
+        }
+        if self.sent_seek.is_none()
+            || now.duration_since(self.last_seek) >= Duration::from_millis(110)
+        {
+            self.send_seek(now);
+        } else {
+            let due = self.last_seek + Duration::from_millis(110);
+            self.pending_seek = Some(if finalize {
+                due.min(now + Duration::from_millis(45))
+            } else {
+                due
+            });
+            self.win.playback_timer(15);
+        }
+    }
+    fn send_seek(&mut self, now: Instant) {
+        self.pending_seek = None;
+        if let Some(e) = &self.engine {
+            if matches!(e.state(), 5 | 6) {
+                // An ended VLC input needs fresh media. EOF is not a user pause.
+                self.start_file();
+                if !self.playing {
+                    return;
+                }
+                self.restart = Some((self.cursor, false));
+            } else {
+                e.seek(self.cursor);
+            }
+            self.sent_seek = Some(self.cursor);
+            self.last_seek = now;
+            self.native_grace = now + Duration::from_millis(220);
+        }
     }
     fn output_time(&self) -> i64 {
         if let Some(t) = self.pointer_time {
@@ -836,6 +965,7 @@ impl App {
             self.action(Act::Open);
             return;
         }
+        self.win.playback_timer(15);
         if self.edit {
             let Some(c) = self.timeline.clip() else {
                 return;
@@ -880,6 +1010,7 @@ impl App {
             return;
         }
         if let Some(e) = &self.engine {
+            self.playback_clock = None;
             if let Some((_, pause)) = &mut self.restart {
                 *pause = !*pause;
                 self.playing = !*pause;
@@ -889,26 +1020,46 @@ impl App {
             } else if matches!(e.state(), 5 | 6) {
                 self.start_file();
             } else {
-                e.play();
                 e.pause(false);
                 self.playing = true;
             }
+        } else {
+            // Preserve Space while the engine is loading the initial file.
+            self.restart = if self.restart.is_none() {
+                Some((0, true))
+            } else {
+                None
+            };
         }
         self.dirty = true;
     }
     fn tick(&mut self) {
         self.receive();
         let now = Instant::now();
+        if self.pending_seek.is_some_and(|due| now >= due) {
+            self.send_seek(now);
+        }
         if let Some(e) = &self.engine {
             let state = e.state();
-            let native = e.has_video() && matches!(state, 3 | 4);
+            let mut native =
+                (matches!(state, 3 | 4) || (self.native_video && state == 2)) && e.has_video();
+            if native && self.opening_picture.is_some() && state == 3 {
+                // The D3D child can exist briefly before the first present.
+                // Keep the decoded still across the first two display refreshes.
+                let ready = self
+                    .opening_handoff
+                    .get_or_insert(now + Duration::from_millis(32));
+                native = now >= *ready;
+            }
             if self.native_video != native {
                 self.native_video = native;
                 self.dirty = true;
             }
             if let Some((t, pause)) = self.restart {
                 if matches!(state, 3 | 4) {
-                    e.seek(t);
+                    if t != 0 || e.time() > 100_000 {
+                        e.seek(t);
+                    }
                     e.pause(pause);
                     self.playing = !pause;
                     self.restart = None;
@@ -918,9 +1069,9 @@ impl App {
             if self.source.is_none() {
                 self.duration = self.duration.max(e.length());
             }
-            if self.edit && !self.playing && state == 3 && self.restart.is_none() {
+            if !self.playing && state == 3 && self.restart.is_none() {
                 e.pause(true);
-            } else if self.edit_run.is_some() && self.playing && state == 4 {
+            } else if (!self.edit || self.edit_run.is_some()) && self.playing && state == 4 {
                 e.pause(false);
             }
             if state == 7 && self.path.is_some() {
@@ -943,20 +1094,48 @@ impl App {
                 self.update_edit_playback(state, time, last);
             } else if !self.edit
                 && self.playing
+                && self.pending_seek.is_none()
+                && self.restart.is_none()
                 && now >= self.native_grace
                 && self.drag.is_none()
                 && matches!(state, 3 | 6)
             {
-                self.cursor = if state == 6 { self.duration } else { e.time() };
                 if state == 6 {
+                    self.cursor = self.duration;
                     self.playing = false;
+                    self.dirty = true;
+                } else {
+                    let sample = e.time();
+                    let clock = self
+                        .playback_clock
+                        .get_or_insert_with(|| PlaybackClock::new(sample, now, self.rate));
+                    let t = clock.position(sample, now, self.rate);
+                    self.cursor = if self.duration > 0 {
+                        t.min(self.duration)
+                    } else {
+                        t
+                    };
                 }
-                if self.last_draw.elapsed() >= Duration::from_millis(100) {
+                if !self.hide && self.last_draw.elapsed() >= Duration::from_millis(80) {
                     self.dirty = true;
                 }
             }
         }
-        self.win.playback_timer(self.edit && self.playing);
+        if self.native_video || !self.status.is_empty() {
+            self.clear_opening_picture();
+        }
+        self.win.playback_timer(
+            if self.pending_seek.is_some()
+                || self.restart.is_some()
+                || (self.playing && (self.edit || !self.native_video))
+            {
+                15
+            } else if self.playing || self.full || self.edit {
+                30
+            } else {
+                150
+            },
+        );
         if self.edit {
             if self.playing
                 && !self.native_video
@@ -1312,10 +1491,12 @@ impl App {
                             let n = (v * 10.).round() as i32;
                             if i.field == Act::Speed {
                                 self.rate = n.clamp(1, 20);
+                                if let Some(e) = &self.engine {
+                                    e.rate(self.rate);
+                                }
                             } else {
                                 self.jump = n.clamp(1, 100);
                             }
-                            self.apply_audio();
                         }
                     }
                 }
@@ -1401,21 +1582,40 @@ impl App {
             }
             Act::Help => message(
                 self.win.hwnd,
-                "Space  재생 / 일시정지      F11  전체화면\nCtrl+O  열기      Ctrl+E  편집 화면\n← →  설정 간격 이동      Ctrl+← →  1초 이동\n영상 위 휠  음량 5%      속도·이동 값 위 휠  0.1\n\n편집에서 ← → 는 한 프레임씩 이동합니다.\nI / O  시작·끝 지정      S  분할      Delete  삭제\nCtrl+D  복제      Ctrl+Z / Y  실행 취소 / 다시 실행\nCtrl+휠  확대      휠  타임라인 이동      Ctrl+S  내보내기",
+                concat!(
+                    "현재 버전  V",
+                    env!("HEVC_DISPLAY_VERSION"),
+                    "\n\n",
+                    "Space  재생 / 일시정지      F11  전체화면\n",
+                    "Ctrl+O  열기      Ctrl+E  편집 화면\n",
+                    "← →  설정 간격 이동      Ctrl+← →  1초 이동\n",
+                    "영상 위 휠  음량 5%      속도·이동 값 위 휠  0.1\n\n",
+                    "편집에서 ← → 는 한 프레임씩 이동합니다.\n",
+                    "I / O  시작·끝 지정      S  분할      Delete  삭제\n",
+                    "Ctrl+D  복제      Ctrl+Z / Y  실행 취소 / 다시 실행\n",
+                    "Ctrl+휠  확대      휠  타임라인 이동      Ctrl+S  내보내기",
+                ),
             ),
             Act::Edit => {
                 if self.path.is_none() {
                     return;
                 }
                 self.edit = !self.edit;
+                self.clear_opening_picture();
                 self.drag = None;
                 if self.edit {
+                    let seeking =
+                        self.pending_seek.take().is_some() || Instant::now() < self.native_grace;
+                    self.sent_seek = None;
+                    self.playback_clock = None;
                     self.playing = false;
                     if self.source.is_none() && self.duration > 0 {
                         self.timeline.reset(self.duration);
                     }
                     if let Some(e) = &self.engine {
-                        self.cursor = e.time();
+                        if !seeking {
+                            self.cursor = e.time();
+                        }
                         e.pause(true);
                     }
                     self.load_editor();
@@ -1460,7 +1660,7 @@ impl App {
                     self.unmute = self.volume;
                     self.volume = 0;
                 }
-                self.apply_audio();
+                self.apply_volume();
             }
             Act::Speed | Act::Jump | Act::Start | Act::End => {
                 if matches!(a, Act::Start | Act::End) && !self.ready() {
@@ -1723,7 +1923,7 @@ impl App {
             (77, false) => Act::Volume,
             (VK_UP | VK_DOWN, false) => {
                 self.volume = (self.volume + if k == VK_UP as u32 { 5 } else { -5 }).clamp(0, 100);
-                self.apply_audio();
+                self.apply_volume();
                 self.dirty = true;
                 return;
             }
@@ -1814,10 +2014,12 @@ impl App {
                     self.typing = None;
                     if hit == Some(Act::Speed) {
                         self.rate = (self.rate + n).clamp(1, 20);
+                        if let Some(e) = &self.engine {
+                            e.rate(self.rate);
+                        }
                     } else {
                         self.jump = (self.jump + n).clamp(1, 100);
                     }
-                    self.apply_audio();
                 } else if self.edit && y >= self.track.y - 40 {
                     if ctrl() {
                         self.zoom_at(self.zoom * 2f64.powi(n), self.output_at(x));
@@ -1827,7 +2029,7 @@ impl App {
                     }
                 } else if self.video.has(x, y) || hit == Some(Act::Volume) {
                     self.volume = (self.volume + n * 5).clamp(0, 100);
-                    self.apply_audio();
+                    self.apply_volume();
                 }
                 self.dirty = true;
             }
@@ -1906,7 +2108,14 @@ impl App {
     }
     pub fn run(mut self) {
         self.win.show();
+        self.receive();
         self.draw();
+        let (base, tx) = (self.base.clone(), self.tx.clone());
+        spawn(move || {
+            crate::update::watch(base, profile_root(), |ready| {
+                let _ = tx.send(Msg::Update(ready));
+            });
+        });
         while pump() {
             for e in events() {
                 self.handle(e);
@@ -1928,6 +2137,10 @@ impl App {
         }
         self.cancel_thumbnails();
         self.cancel_photo();
+        self.clear_opening_picture();
+        if let Some(ready) = self.update.take() {
+            ready.install_on_exit(&self.base);
+        }
         std::process::exit(0);
     }
 }

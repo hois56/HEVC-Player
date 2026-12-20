@@ -324,6 +324,22 @@ impl Source {
         }
         c
     }
+    pub fn opening_picture(
+        path: &Path,
+        tools: &Path,
+        w: i32,
+        h: i32,
+        job: &Job,
+    ) -> Option<Picture> {
+        let source = Self::probe(path, tools, 0, job).ok()?;
+        // Avoid competing with the player for a second GPU session or
+        // tone-mapping a UHD frame while native playback starts.
+        if source.hdr || u64::from(source.width) * u64::from(source.height) > 1920 * 1080 {
+            return None;
+        }
+        source.gpu_previews.store(false, Ordering::Relaxed);
+        source.picture(0, w, h, job).ok()
+    }
     pub fn picture(&self, t: i64, w: i32, h: i32, job: &Job) -> Result<Picture> {
         self.decode_preview(job, |gpu| {
             let mut c = self.decoder_at(t - 1, gpu);

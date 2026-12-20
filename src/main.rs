@@ -2,6 +2,7 @@
 mod app;
 mod media;
 mod timeline;
+mod update;
 mod vlc;
 mod window;
 
@@ -12,8 +13,8 @@ fn main() {
         .unwrap()
         .to_owned();
     let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
-    match unsafe { window::Window::create() } {
-        Ok(win) => app::App::new(win, base, path).run(),
+    match app::App::new(base, path) {
+        Ok(app) => app.run(),
         Err(e) => window::message(std::ptr::null_mut(), &e),
     }
 }

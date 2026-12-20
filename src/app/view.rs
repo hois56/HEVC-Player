@@ -10,7 +10,7 @@ const MUTED: u32 = 0xa3afaf;
 const DIM: u32 = 0x829091;
 const MINT: u32 = 0x8fe4c1;
 const DEEP: u32 = 0x112b24;
-const FOOT: i32 = 58;
+pub(super) const FOOT: i32 = 58;
 fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect::new(x, y, w, h)
 }
@@ -193,7 +193,6 @@ impl App {
             .take()
             .filter(|c| c.fits(&self.win))
             .unwrap_or_else(|| unsafe { Canvas::new(&self.win) });
-        c.fill(r(0, 0, w, h), STAGE);
         let name = self
             .path
             .as_deref()
@@ -202,6 +201,7 @@ impl App {
             .to_string_lossy()
             .into_owned();
         if self.edit {
+            c.fill(r(0, 0, w, h), STAGE);
             self.editor_view(&c, w, h, &name);
         } else {
             self.player_view(&c, w, h, &name);
@@ -211,9 +211,17 @@ impl App {
             self.start_preview();
             self.update_thumbnails();
         }
-        let still = self.preview.as_deref();
+        let still = if self.edit {
+            self.preview.as_deref()
+        } else {
+            self.opening_picture.as_ref()
+        };
         let show = self.path.is_some()
-            && self.native_video
+            && (self.native_video
+                || (!self.edit
+                    && still.is_none()
+                    && self.playing
+                    && Instant::now() < self.native_grace))
             && (!self.edit || self.edit_run.is_some() || self.playing || still.is_none());
         self.win.place(
             self.video,
@@ -223,12 +231,9 @@ impl App {
             } else {
                 0
             },
-            self.edit && self.path.is_some(),
+            self.path.is_some() && (self.edit || still.is_some()),
         );
-        if self.edit
-            && !show
-            && let Some(p) = still
-        {
+        if !show && let Some(p) = still {
             let v = self.video;
             let dest = if (p.w, p.h) == self.preview_size {
                 v
@@ -240,14 +245,26 @@ impl App {
                 );
                 r(v.x + (v.w - w) / 2, v.y + (v.h - h) / 2, w, h)
             };
-            c.picture(dest, p);
+            if self.full && !self.edit && !self.hide {
+                c.clip(r(0, 0, w, h - FOOT));
+                c.picture(dest, p);
+                c.unclip();
+            } else {
+                c.picture(dest, p);
+            }
         } else if !show {
             if self.path.is_none() && self.engine.is_some() && self.status.is_empty() {
                 self.welcome(&c);
             } else {
                 c.text(
                     self.video,
-                    if self.status.is_empty() {
+                    if !self.playing
+                        && self.duration > 0
+                        && self.cursor == self.duration
+                        && self.status.is_empty()
+                    {
+                        "재생이 끝났습니다. Space를 누르면 처음부터 재생합니다."
+                    } else if self.status.is_empty() {
                         "영상을 여는 중…"
                     } else {
                         &self.status
@@ -342,6 +359,9 @@ impl App {
         let head = if self.full { 0 } else { 36 };
         let foot = if self.hide { 0 } else { FOOT };
         self.video = r(0, head, w, h - head - if self.full { 0 } else { foot });
+        if !self.native_video {
+            c.fill(self.video, if self.path.is_some() { 0 } else { STAGE });
+        }
         if head > 0 {
             c.fill(r(0, 0, w, head), CHROME);
             self.button(c, r(7, 4, 108, 28), Act::Open, "파일 열기", Button::Raised);
@@ -506,7 +526,7 @@ impl App {
         self.needed.push(0);
         let mid = w - left - right;
         self.video = r(left + 8, header + 8, mid - 16, top - header - 57);
-        c.fill(self.video, 0x090c0d);
+        c.fill(self.video, 0);
         let preview_y = top - 40;
         let cx = left + mid / 2;
         self.button(

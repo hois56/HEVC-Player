@@ -8,6 +8,8 @@ SetCompressor /SOLID zlib
 !include "LogicLib.nsh"
 !include "WinVer.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
+!include "WordFunc.nsh"
 
 !ifndef APP_NAME
     !define APP_NAME "HEVC 플레이어"
@@ -81,6 +83,56 @@ Function .onInit
     ${EndIf}
     SetShellVarContext current
     SetRegView 64
+    ; Serialize installers, including updates requested by two player windows.
+    System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\${APP_ID}.Setup") p .r0 ?e'
+    Pop $1
+    ${If} $0 == 0
+    ${OrIf} $1 == 183
+        SetErrorLevel 2
+        Abort
+    ${EndIf}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/UPDATE" $1
+    IfErrors normal_install
+    ; The player starts us just before it exits. Never replace a running
+    ; copy, move an install, resurrect an uninstalled app or downgrade.
+    StrCpy $2 240
+wait_for_exit:
+    ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
+    StrCmp $0 "$INSTDIR" 0 skip_update
+    IfFileExists "$INSTDIR\${APP_EXE}" 0 skip_update
+    ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+    StrCmp $0 "" skip_update
+    ; Compare numeric versions first, then beta numbers. A stable release
+    ; takes precedence over all betas of the same version.
+    ${WordFind} "$0" "b" "+1" $3
+    ${WordFind} "${APP_VERSION}" "b" "+1" $4
+    ${VersionCompare} "$4" "$3" $1
+    ${If} $1 == 0
+        StrCmp $0 $3 skip_update
+        StrCmp "${APP_VERSION}" $4 check_player_lock
+        ${WordFind} "$0" "b" "+2" $3
+        ${WordFind} "${APP_VERSION}" "b" "+2" $4
+        ${VersionCompare} "$4" "$3" $1
+    ${EndIf}
+    StrCmp $1 "1" 0 skip_update
+check_player_lock:
+    ClearErrors
+    FileOpen $0 "$INSTDIR\${APP_EXE}" a
+    IfErrors retry_update
+    FileClose $0
+    Goto normal_install
+retry_update:
+    IntOp $2 $2 - 1
+    StrCmp $2 0 skip_update
+    Sleep 250
+    Goto wait_for_exit
+skip_update:
+    SetErrorLevel 3
+    Abort
+normal_install:
+    ClearErrors
 FunctionEnd
 
 Function DefaultAppsUri
