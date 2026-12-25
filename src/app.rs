@@ -25,6 +25,9 @@ use windows_sys::Win32::UI::{
 };
 
 const SECOND: i64 = 1_000_000;
+const VIDEO_ZOOM_STEPS: &[i32] = &[
+    100, 110, 125, 140, 160, 180, 200, 225, 250, 275, 300, 350, 400,
+];
 mod view;
 pub fn clock(t: i64) -> String {
     let ms = (t.max(0) + 500) / 1000;
@@ -79,6 +82,7 @@ enum Act {
     Media,
     Pan,
     Inspector,
+    VideoZoomReset,
 }
 #[derive(Clone, Copy)]
 enum Drag {
@@ -97,6 +101,12 @@ enum Drag {
         origin: i64,
     },
     Media,
+    Video {
+        x: i32,
+        y: i32,
+        origin: (f64, f64),
+        moved: bool,
+    },
 }
 enum Msg {
     OpeningPicture(u64, Option<Picture>),
@@ -299,6 +309,9 @@ pub struct App {
     next_thumbnail_id: u64,
     zoom: f64,
     pan: i64,
+    video_zoom_pct: i32,
+    video_focus: (f64, f64),
+    applied_video_crop: Option<Option<String>>,
     trim: Option<Clip>,
     export: Option<Arc<Job>>,
     track: Rect,
@@ -398,6 +411,9 @@ impl App {
             next_thumbnail_id: 0,
             zoom: 1.,
             pan: 0,
+            video_zoom_pct: 100,
+            video_focus: (0.5, 0.5),
+            applied_video_crop: None,
             trim: None,
             export: None,
             track: Rect::default(),
@@ -465,6 +481,7 @@ impl App {
         self.sent_seek = None;
         self.playback_clock = None;
         self.native_video = false;
+        self.applied_video_crop = None;
         self.playing = false;
         self.win.playback_timer(15);
         self.bounded_input = false;
@@ -525,6 +542,7 @@ impl App {
         self.pointer_time = None;
         self.pan = 0;
         self.zoom = 1.;
+        self.reset_video_zoom();
         self.drag = None;
         self.trim = None;
         self.typing = None;
@@ -911,6 +929,7 @@ impl App {
                 self.cursor = start;
                 self.playing = true;
                 self.native_video = false;
+                self.applied_video_crop = None;
                 self.apply_audio();
             }
             Err(error) => {
@@ -1053,6 +1072,9 @@ impl App {
             }
             if self.native_video != native {
                 self.native_video = native;
+                if !native {
+                    self.applied_video_crop = None;
+                }
                 self.dirty = true;
             }
             if let Some((t, pause)) = self.restart {
@@ -1120,6 +1142,9 @@ impl App {
                     self.dirty = true;
                 }
             }
+        }
+        if self.native_video {
+            self.apply_video_view();
         }
         if self.native_video || !self.status.is_empty() {
             self.clear_opening_picture();
@@ -1589,7 +1614,8 @@ impl App {
                     "Space  재생 / 일시정지      F11  전체화면\n",
                     "Ctrl+O  열기      Ctrl+E  편집 화면\n",
                     "← →  설정 간격 이동      Ctrl+← →  1초 이동\n",
-                    "영상 위 휠  음량 5%      속도·이동 값 위 휠  0.1\n\n",
+                    "영상 위 휠  음량 5%      속도·이동 값 위 휠  0.1\n",
+                    "영상 위 Ctrl+휠  확대·축소      Ctrl+0  원래 크기\n\n",
                     "편집에서 ← → 는 한 프레임씩 이동합니다.\n",
                     "I / O  시작·끝 지정      S  분할      Delete  삭제\n",
                     "Ctrl+D  복제      Ctrl+Z / Y  실행 취소 / 다시 실행\n",
@@ -1673,6 +1699,7 @@ impl App {
                 });
             }
             Act::Inspector => self.inspector = !self.inspector,
+            Act::VideoZoomReset => self.reset_video_zoom(),
             Act::Fit | Act::Plus | Act::Minus => self.zoom_at(
                 if a == Act::Fit {
                     1.
@@ -1739,6 +1766,155 @@ impl App {
     fn visible(&self) -> i64 {
         ((self.timeline.total().max(1) as f64 / self.zoom).ceil() as i64).max(1)
     }
+    fn video_zoom(&self) -> f64 {
+        self.video_zoom_pct as f64 / 100.
+    }
+    fn video_source_size(&self) -> Option<(u32, u32)> {
+        self.engine
+            .as_ref()
+            .and_then(Engine::video_size)
+            .or_else(|| {
+                self.source
+                    .as_ref()
+                    .filter(|s| s.width > 0 && s.height > 0)
+                    .map(|s| (s.width as u32, s.height as u32))
+            })
+            .or_else(|| {
+                self.preview
+                    .as_deref()
+                    .or(self.opening_picture.as_ref())
+                    .filter(|p| p.w > 0 && p.h > 0)
+                    .map(|p| (p.w as u32, p.h as u32))
+            })
+    }
+    // Returns (vis_w, vis_h, disp_x, disp_y, disp_w, disp_h) for a given zoom factor
+    // in logical viewport coordinates while preserving the source aspect ratio.
+    fn video_view_metrics(&self, z: f64, src: (u32, u32)) -> (f64, f64, f64, f64, f64, f64) {
+        let vp = self.video;
+        let vw = vp.w.max(1) as f64;
+        let vh = vp.h.max(1) as f64;
+        let sw = src.0.max(1) as f64;
+        let sh = src.1.max(1) as f64;
+        let fit = (vw / sw).min(vh / sh);
+        let vis_w = (vw / (sw * fit * z)).min(1.);
+        let vis_h = (vh / (sh * fit * z)).min(1.);
+        let disp_w = (sw * fit * z).min(vw);
+        let disp_h = (sh * fit * z).min(vh);
+        let disp_x = vp.x as f64 + (vw - disp_w) * 0.5;
+        let disp_y = vp.y as f64 + (vh - disp_h) * 0.5;
+        (vis_w, vis_h, disp_x, disp_y, disp_w, disp_h)
+    }
+    fn clamp_video_focus(&mut self) {
+        if self.video_zoom_pct <= 100 {
+            self.video_focus = (0.5, 0.5);
+            return;
+        }
+        let src = self
+            .video_source_size()
+            .unwrap_or((self.video.w.max(1) as u32, self.video.h.max(1) as u32));
+        let (vis_w, vis_h, ..) = self.video_view_metrics(self.video_zoom(), src);
+        self.video_focus.0 = self.video_focus.0.clamp(vis_w * 0.5, 1. - vis_w * 0.5);
+        self.video_focus.1 = self.video_focus.1.clamp(vis_h * 0.5, 1. - vis_h * 0.5);
+    }
+    pub(super) fn video_still_rect(&self, pw: i32, ph: i32) -> Rect {
+        let vp = self.video;
+        if vp.w <= 0 || vp.h <= 0 || pw <= 0 || ph <= 0 {
+            return vp;
+        }
+        let fit = (vp.w as f64 / pw as f64).min(vp.h as f64 / ph as f64);
+        let z = self.video_zoom();
+        let rw = pw as f64 * fit * z;
+        let rh = ph as f64 * fit * z;
+        let (vis_w, vis_h, disp_x, disp_y, disp_w, disp_h) =
+            self.video_view_metrics(z, (pw as u32, ph as u32));
+        let fx = self.video_focus.0.clamp(vis_w * 0.5, 1. - vis_w * 0.5);
+        let fy = self.video_focus.1.clamp(vis_h * 0.5, 1. - vis_h * 0.5);
+        let x = disp_x + disp_w * 0.5 - fx * rw;
+        let y = disp_y + disp_h * 0.5 - fy * rh;
+        Rect::new(
+            x.round() as i32,
+            y.round() as i32,
+            rw.round().max(1.) as i32,
+            rh.round().max(1.) as i32,
+        )
+    }
+    pub(super) fn apply_video_view(&mut self) {
+        if !self.native_video {
+            return;
+        }
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let crop = if self.video_zoom_pct <= 100 {
+            None
+        } else {
+            let Some((src_w, src_h)) = self.video_source_size() else {
+                return;
+            };
+            let z = self.video_zoom();
+            let (vis_w, vis_h, ..) = self.video_view_metrics(z, (src_w, src_h));
+            let fx = self.video_focus.0.clamp(vis_w * 0.5, 1. - vis_w * 0.5);
+            let fy = self.video_focus.1.clamp(vis_h * 0.5, 1. - vis_h * 0.5);
+            let cw = ((vis_w * src_w as f64).round() as u32).clamp(2, src_w);
+            let ch = ((vis_h * src_h as f64).round() as u32).clamp(2, src_h);
+            let cx = ((fx * src_w as f64 - cw as f64 * 0.5).round() as i64)
+                .clamp(0, (src_w - cw) as i64) as u32;
+            let cy = ((fy * src_h as f64 - ch as f64 * 0.5).round() as i64)
+                .clamp(0, (src_h - ch) as i64) as u32;
+            let right = src_w - cx - cw;
+            let bottom = src_h - cy - ch;
+            // VLC 3.x interprets "%ux%u+%u+%u" as right x bottom + left + top,
+            // whereas "%u+%u+%u+%u" unambiguously crops left, top, right, bottom borders.
+            Some(format!("{cx}+{cy}+{right}+{bottom}"))
+        };
+        if self.applied_video_crop.as_ref() == Some(&crop) {
+            return;
+        }
+        engine.set_crop(crop.as_deref());
+        self.applied_video_crop = Some(crop);
+    }
+    fn reset_video_zoom(&mut self) {
+        self.video_zoom_pct = 100;
+        self.video_focus = (0.5, 0.5);
+        self.apply_video_view();
+        self.dirty = true;
+    }
+    fn step_video_zoom(&mut self, steps: i32, mx: i32, my: i32) {
+        let cur_idx = VIDEO_ZOOM_STEPS
+            .iter()
+            .position(|&p| p == self.video_zoom_pct)
+            .unwrap_or(0) as i32;
+        let next_idx = (cur_idx + steps).clamp(0, VIDEO_ZOOM_STEPS.len() as i32 - 1) as usize;
+        let next_pct = VIDEO_ZOOM_STEPS[next_idx];
+        if next_pct == self.video_zoom_pct {
+            return;
+        }
+        let old_z = self.video_zoom();
+        let new_z = next_pct as f64 / 100.;
+        if self.video.w > 0 && self.video.h > 0 && next_pct > 100 {
+            let src = self
+                .video_source_size()
+                .unwrap_or((self.video.w as u32, self.video.h as u32));
+            let (vis_w_old, vis_h_old, dx_old, dy_old, dw_old, dh_old) =
+                self.video_view_metrics(old_z, src);
+            let rx_old = ((mx as f64 - dx_old) / dw_old).clamp(0., 1.);
+            let ry_old = ((my as f64 - dy_old) / dh_old).clamp(0., 1.);
+            let img_x = (self.video_focus.0 - vis_w_old * 0.5) + rx_old * vis_w_old;
+            let img_y = (self.video_focus.1 - vis_h_old * 0.5) + ry_old * vis_h_old;
+            let (vis_w_new, vis_h_new, dx_new, dy_new, dw_new, dh_new) =
+                self.video_view_metrics(new_z, src);
+            let rx_new = ((mx as f64 - dx_new) / dw_new).clamp(0., 1.);
+            let ry_new = ((my as f64 - dy_new) / dh_new).clamp(0., 1.);
+            self.video_focus = (
+                img_x + (0.5 - rx_new) * vis_w_new,
+                img_y + (0.5 - ry_new) * vis_h_new,
+            );
+        }
+        self.video_zoom_pct = next_pct;
+        self.clamp_video_focus();
+        self.apply_video_view();
+        self.dirty = true;
+    }
     fn clamp_pan(&mut self) {
         self.pan = self
             .pan
@@ -1789,7 +1965,7 @@ impl App {
             .find(|(r, _)| r.has(x, y))
             .map(|(_, a)| *a)
     }
-    fn drag_to(&mut self, x: i32, done: bool) {
+    fn drag_to(&mut self, x: i32, y: i32, done: bool) {
         let Some(d) = self.drag else { return };
         match d {
             Drag::Seek => {
@@ -1864,6 +2040,32 @@ impl App {
                 }
             }
             Drag::Media => {}
+            Drag::Video {
+                x: sx,
+                y: sy,
+                origin,
+                moved,
+            } => {
+                let moved = moved || (x - sx).abs() > 4 || (y - sy).abs() > 4;
+                if let Some(Drag::Video { moved: active, .. }) = &mut self.drag {
+                    *active = moved;
+                }
+                if moved && self.video.w > 0 && self.video.h > 0 {
+                    let src = self
+                        .video_source_size()
+                        .unwrap_or((self.video.w as u32, self.video.h as u32));
+                    let (vis_w, vis_h, _, _, disp_w, disp_h) =
+                        self.video_view_metrics(self.video_zoom(), src);
+                    self.video_focus = (
+                        origin.0 - ((x - sx) as f64 / disp_w) * vis_w,
+                        origin.1 - ((y - sy) as f64 / disp_h) * vis_h,
+                    );
+                    self.clamp_video_focus();
+                    self.apply_video_view();
+                } else if done && !moved {
+                    self.action(Act::Play);
+                }
+            }
         };
         self.dirty = true;
     }
@@ -1887,6 +2089,7 @@ impl App {
             (VK_SPACE, _) => Act::Play,
             (79, true) => Act::Open,
             (69, true) => Act::Edit,
+            (48 | VK_NUMPAD0, true) => Act::VideoZoomReset,
             (83, true) if self.edit => Act::Export,
             (90, true) if self.edit => {
                 if shift {
@@ -1985,7 +2188,7 @@ impl App {
                     self.activity = Instant::now();
                 }
                 if self.drag.is_some() {
-                    self.drag_to(x, false);
+                    self.drag_to(x, y, false);
                 }
                 let hit = self.hit(x, y);
                 if hit != self.hover {
@@ -1993,7 +2196,7 @@ impl App {
                     self.dirty = true;
                 }
             }
-            Event::Wheel(x, y, d) => {
+            Event::Wheel(x, y, d, control) => {
                 let (x, y) = (self.win.logical(x), self.win.logical(y));
                 self.activity = Instant::now();
                 if self.export.is_some() {
@@ -2021,11 +2224,15 @@ impl App {
                         self.jump = (self.jump + n).clamp(1, 100);
                     }
                 } else if self.edit && y >= self.track.y - 40 {
-                    if ctrl() {
+                    if control {
                         self.zoom_at(self.zoom * 2f64.powi(n), self.output_at(x));
                     } else {
                         self.pan -= self.visible() * n as i64 / 6;
                         self.clamp_pan();
+                    }
+                } else if self.video.has(x, y) && control {
+                    if self.path.is_some() {
+                        self.step_video_zoom(n, x, y);
                     }
                 } else if self.video.has(x, y) || hit == Some(Act::Volume) {
                     self.volume = (self.volume + n * 5).clamp(0, 100);
@@ -2088,11 +2295,22 @@ impl App {
                         }
                     }
                     Some(a) if self.enabled(a) => self.action(a),
-                    None if self.video.has(x, y) => self.action(Act::Play),
+                    None if self.video.has(x, y) => {
+                        if self.video_zoom_pct > 100 && self.path.is_some() {
+                            self.drag = Some(Drag::Video {
+                                x,
+                                y,
+                                origin: self.video_focus,
+                                moved: false,
+                            });
+                        } else {
+                            self.action(Act::Play);
+                        }
+                    }
                     _ => {}
                 };
                 if matches!(self.drag, Some(Drag::Seek | Drag::Ruler)) {
-                    self.drag_to(x, false);
+                    self.drag_to(x, y, false);
                 }
                 self.dirty = true;
             }
@@ -2101,7 +2319,7 @@ impl App {
                 if matches!(self.drag, Some(Drag::Media)) && self.track.has(x, y) {
                     self.action(Act::Add);
                 }
-                self.drag_to(x, true);
+                self.drag_to(x, y, true);
                 self.drag = None;
             }
         }

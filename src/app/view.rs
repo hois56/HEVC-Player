@@ -223,35 +223,29 @@ impl App {
                     && self.playing
                     && Instant::now() < self.native_grace))
             && (!self.edit || self.edit_run.is_some() || self.playing || still.is_none());
+        let covered = if self.full && !self.edit && !self.hide {
+            FOOT
+        } else {
+            0
+        };
         self.win.place(
             self.video,
+            self.video,
             show,
-            if self.full && !self.edit && !self.hide {
-                FOOT
-            } else {
-                0
-            },
+            covered,
             self.path.is_some() && (self.edit || still.is_some()),
         );
         if !show && let Some(p) = still {
-            let v = self.video;
-            let dest = if (p.w, p.h) == self.preview_size {
-                v
-            } else {
-                let scale = (v.w as f64 / p.w as f64).min(v.h as f64 / p.h as f64);
-                let (w, h) = (
-                    (p.w as f64 * scale).round() as i32,
-                    (p.h as f64 * scale).round() as i32,
-                );
-                r(v.x + (v.w - w) / 2, v.y + (v.h - h) / 2, w, h)
-            };
-            if self.full && !self.edit && !self.hide {
-                c.clip(r(0, 0, w, h - FOOT));
-                c.picture(dest, p);
-                c.unclip();
-            } else {
-                c.picture(dest, p);
-            }
+            let dest = self.video_still_rect(p.w, p.h);
+            let clip = r(
+                self.video.x,
+                self.video.y,
+                self.video.w,
+                (self.video.h - covered).max(0),
+            );
+            c.clip(clip);
+            c.picture(dest, p);
+            c.unclip();
         } else if !show {
             if self.path.is_none() && self.engine.is_some() && self.status.is_empty() {
                 self.welcome(&c);
@@ -274,6 +268,7 @@ impl App {
                 );
             }
         }
+        self.apply_video_view();
         c.present();
         self.canvas = Some(c);
     }
@@ -365,9 +360,24 @@ impl App {
         if head > 0 {
             c.fill(r(0, 0, w, head), CHROME);
             self.button(c, r(7, 4, 108, 28), Act::Open, "파일 열기", Button::Raised);
+            let zoomed = self.video_zoom_pct != 100;
             if !name.is_empty() {
                 c.fill(r(128, 10, 1, 16), LINE);
-                c.text(r(142, 0, w - 316, head), name, MUTED, false);
+                c.text(
+                    r(142, 0, (w - if zoomed { 386 } else { 316 }).max(0), head),
+                    name,
+                    MUTED,
+                    false,
+                );
+            }
+            if zoomed {
+                self.button(
+                    c,
+                    r(w - 208, 4, 66, 28),
+                    Act::VideoZoomReset,
+                    &format!("{}%", self.video_zoom_pct),
+                    Button::Field,
+                );
             }
             self.button(
                 c,
@@ -460,7 +470,22 @@ impl App {
             false,
             Face::Heading,
         );
-        c.text(r(235, 0, w - 390, header), name, MUTED, false);
+        let zoomed = self.video_zoom_pct != 100;
+        c.text(
+            r(235, 0, (w - if zoomed { 462 } else { 390 }).max(0), header),
+            name,
+            MUTED,
+            false,
+        );
+        if zoomed {
+            self.button(
+                c,
+                r(w - 209, 8, 66, 30),
+                Act::VideoZoomReset,
+                &format!("{}%", self.video_zoom_pct),
+                Button::Field,
+            );
+        }
         self.button(
             c,
             r(w - 135, 7, 123, 32),

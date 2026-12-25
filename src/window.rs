@@ -61,7 +61,7 @@ pub enum Event {
     Up(i32, i32),
     Move(i32, i32),
     Double(i32, i32),
-    Wheel(i32, i32, i32),
+    Wheel(i32, i32, i32, bool),
     Key(u32, bool, bool),
     Text(u16),
 }
@@ -114,7 +114,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isi
         WM_MOUSEWHEEL => {
             let mut p = POINT { x, y };
             ScreenToClient(hwnd, &mut p);
-            event(Event::Wheel(p.x, p.y, (wp >> 16) as i16 as i32));
+            const MK_CONTROL: usize = 0x0008;
+            let control = (wp & MK_CONTROL) != 0 || ctrl();
+            event(Event::Wheel(p.x, p.y, (wp >> 16) as i16 as i32, control));
         }
         WM_KEYDOWN if wp == VK_SPACE as usize && lp & (1 << 30) != 0 => {}
         WM_KEYDOWN => event(Event::Key(wp as u32, ctrl(), shift())),
@@ -158,10 +160,12 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isi
 }
 pub struct Window {
     pub hwnd: HWND,
+    pub video_host: HWND,
     pub video: HWND,
     pub dpi: i32,
     old: WINDOWPLACEMENT,
-    last_video: Option<(Rect, bool, i32, i32)>,
+    last_host: Option<(Rect, bool, i32)>,
+    last_video: Option<(Rect, bool, i32)>,
     timer_ms: u32,
     gdiplus: usize,
     ui_fonts: [HANDLE; 2],
@@ -229,7 +233,7 @@ impl Window {
         if RegisterClassW(&video_wc) == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let video = CreateWindowExW(
+        let video_host = CreateWindowExW(
             0,
             video_class.as_ptr(),
             null(),
@@ -243,6 +247,23 @@ impl Window {
             inst,
             null(),
         );
+        if video_host.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let video = CreateWindowExW(
+            0,
+            video_class.as_ptr(),
+            null(),
+            WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN,
+            0,
+            0,
+            1,
+            1,
+            video_host,
+            null_mut(),
+            inst,
+            null(),
+        );
         if video.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -252,9 +273,11 @@ impl Window {
         old.length = size_of::<WINDOWPLACEMENT>() as u32;
         Ok(Self {
             hwnd,
+            video_host,
             video,
             dpi,
             old,
+            last_host: None,
             last_video: None,
             timer_ms: 15,
             gdiplus: 0,
@@ -316,48 +339,79 @@ impl Window {
             self.timer_ms = ms;
         }
     }
-    pub fn place(&mut self, mut r: Rect, visible: bool, covered: i32, keep_live: bool) {
-        // Some video drivers defer creating a swap chain for a hidden HWND.
-        // Keep the editor's decoder target sized and mapped behind the client
-        // boundary while the retained picture is on screen.
+    pub fn place(
+        &mut self,
+        r: Rect,
+        viewport: Rect,
+        visible: bool,
+        covered: i32,
+        keep_live: bool,
+    ) {
+        // Clip the zoomed video surface using a fixed viewport parent window so
+        // zoom/pan updates are a single atomic SetWindowPos without SetWindowRgn
+        // mismatches or one-frame distortion.
+        let mut host = Rect::new(
+            viewport.x,
+            viewport.y,
+            viewport.w,
+            (viewport.h - covered).max(0),
+        );
         if keep_live && !visible {
-            r.y = -r.h - 1;
+            host.y = -host.h - 1;
         }
-        let visible = visible || keep_live;
-        if self.last_video == Some((r, visible, self.dpi, covered)) {
-            return;
-        }
-        let previous_cover = self.last_video.map(|v| v.3).unwrap_or(0);
-        self.last_video = Some((r, visible, self.dpi, covered));
+        let show = visible || keep_live;
+        let child = Rect::new(r.x - viewport.x, r.y - viewport.y, r.w, r.h);
         let px = |n: i32| (n as f64 * self.dpi as f64 / 96.).round() as i32;
-        let width = px(r.x + r.w) - px(r.x);
-        let height = px(r.y + r.h) - px(r.y);
-        unsafe {
-            if covered > 0 {
-                let region = CreateRectRgn(0, 0, width, (px(r.y + r.h - covered) - px(r.y)).max(0));
-                if SetWindowRgn(self.video, region, 1) == 0 {
-                    DeleteObject(region);
-                }
-            } else if previous_cover > 0 {
-                SetWindowRgn(self.video, null_mut(), 1);
+        if self.last_host != Some((host, show, self.dpi)) {
+            self.last_host = Some((host, show, self.dpi));
+            let hx = px(host.x);
+            let hy = px(host.y);
+            let hw = (px(host.x + host.w) - hx).max(1);
+            let hh = (px(host.y + host.h) - hy).max(1);
+            unsafe {
+                SetWindowPos(
+                    self.video_host,
+                    null_mut(),
+                    hx,
+                    hy,
+                    hw,
+                    hh,
+                    SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | if show {
+                            SWP_SHOWWINDOW
+                        } else {
+                            SWP_HIDEWINDOW
+                        },
+                );
             }
-            SetWindowPos(
-                self.video,
-                null_mut(),
-                px(r.x),
-                px(r.y),
-                width,
-                height,
-                SWP_NOZORDER
-                    | SWP_NOACTIVATE
-                    | if visible {
-                        SWP_SHOWWINDOW
-                    } else {
-                        SWP_HIDEWINDOW
-                    },
-            );
-            if visible {
-                InvalidateRect(self.video, null(), 1);
+        }
+        if self.last_video != Some((child, show, self.dpi)) {
+            self.last_video = Some((child, show, self.dpi));
+            let vx = px(child.x);
+            let vy = px(child.y);
+            let vw = (px(child.x + child.w) - vx).max(1);
+            let vh = (px(child.y + child.h) - vy).max(1);
+            unsafe {
+                SetWindowPos(
+                    self.video,
+                    null_mut(),
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOCOPYBITS
+                        | if show {
+                            SWP_SHOWWINDOW
+                        } else {
+                            SWP_HIDEWINDOW
+                        },
+                );
+                if show {
+                    InvalidateRect(self.video, null(), 1);
+                }
             }
         }
     }

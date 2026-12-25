@@ -43,7 +43,9 @@ api! {
     media_player_get_state: unsafe extern "C" fn(Handle)->i32,
     media_player_set_rate: unsafe extern "C" fn(Handle,f32)->i32,
     audio_set_volume: unsafe extern "C" fn(Handle,i32)->i32,
-    media_player_has_vout: unsafe extern "C" fn(Handle)->u32
+    media_player_has_vout: unsafe extern "C" fn(Handle)->u32,
+    video_get_size: unsafe extern "C" fn(Handle,u32,*mut u32,*mut u32)->i32,
+    video_set_crop_geometry: unsafe extern "C" fn(Handle,*const c_char)
 }
 
 pub struct Engine {
@@ -160,6 +162,24 @@ impl Engine {
     }
     pub fn has_video(&self) -> bool {
         unsafe { (self.api.media_player_has_vout)(self.player) > 0 }
+    }
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        let (mut w, mut h) = (0u32, 0u32);
+        unsafe {
+            if (self.api.video_get_size)(self.player, 0, &mut w, &mut h) == 0 && w > 0 && h > 0 {
+                Some((w, h))
+            } else {
+                None
+            }
+        }
+    }
+    pub fn set_crop(&self, geometry: Option<&str>) {
+        unsafe {
+            match geometry.and_then(|s| CString::new(s).ok()) {
+                Some(c) => (self.api.video_set_crop_geometry)(self.player, c.as_ptr()),
+                None => (self.api.video_set_crop_geometry)(self.player, ptr::null()),
+            }
+        }
     }
     #[cfg(test)]
     pub fn snapshot(&self, path: &Path) -> Result<()> {

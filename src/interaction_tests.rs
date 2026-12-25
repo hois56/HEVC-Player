@@ -99,6 +99,7 @@ fn native_player_and_editor() {
             .is_some_and(|e| e.has_video() && e.time() > 100_000)
     });
     check_player_transport(&mut app);
+    check_video_zoom(&mut app);
     check_fullscreen_controls(&mut app);
     app.key(69, true, false);
     until(&mut app, "editor frames and thumbnails", |a| {
@@ -245,6 +246,112 @@ fn check_player_transport(app: &mut App) {
     until(app, "rapid pause and resume", |a| {
         a.engine.as_ref().unwrap().state() == 3 && a.cursor > target + 300_000
     });
+}
+
+fn check_video_zoom(app: &mut App) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetParent, GetWindowRect};
+
+    app.draw();
+    let vp = app.video;
+    let dpi = app.win.dpi;
+    let px = |n: i32| (n as f64 * dpi as f64 / 96.).round() as i32;
+    let cx = px(vp.x + vp.w / 2);
+    let cy = px(vp.y + vp.h / 2);
+
+    assert_eq!(app.video_zoom_pct, 100);
+    assert_eq!(app.video_focus, (0.5, 0.5));
+    assert!(!app.hits.iter().any(|(_, a)| *a == Act::VideoZoomReset));
+
+    // Plain wheel over video changes volume without zooming.
+    let vol = app.volume;
+    app.handle(Event::Wheel(cx, cy, -120, false));
+    assert_eq!(app.video_zoom_pct, 100);
+    assert_eq!(app.volume, (vol - 5).max(0));
+    app.handle(Event::Wheel(cx, cy, 120, false));
+    assert_eq!(app.volume, vol);
+
+    // Ctrl+wheel up zooms via VLC GPU crop without resizing the native video HWND.
+    let mut video_r_before = unsafe { std::mem::zeroed() };
+    unsafe {
+        GetWindowRect(app.win.video, &mut video_r_before);
+    }
+    let (src_w, src_h) = app.engine.as_ref().unwrap().video_size().unwrap();
+    app.handle(Event::Wheel(cx, cy, 120, true));
+    assert_eq!(app.video_zoom_pct, 110);
+    app.draw();
+    assert!(app.hits.iter().any(|(_, a)| *a == Act::VideoZoomReset));
+    let crop_110 = app.applied_video_crop.clone();
+    let Some(Some(g)) = &crop_110 else {
+        panic!("expected GPU crop geometry, got {crop_110:?}");
+    };
+    let parts: Vec<u32> = g.split('+').map(|s| s.parse().unwrap()).collect();
+    assert_eq!(parts.len(), 4, "expected L+T+R+B crop geometry, got {g}");
+    let (left, top, right, bottom) = (parts[0], parts[1], parts[2], parts[3]);
+    let cw = src_w - left - right;
+    let ch = src_h - top - bottom;
+    assert!(cw < src_w && ch <= src_h && cw > 0 && ch > 0);
+    unsafe {
+        assert_eq!(GetParent(app.win.video), app.win.video_host);
+        let mut video_r_after = std::mem::zeroed();
+        GetWindowRect(app.win.video, &mut video_r_after);
+        assert_eq!(
+            (
+                video_r_after.left,
+                video_r_after.top,
+                video_r_after.right,
+                video_r_after.bottom
+            ),
+            (
+                video_r_before.left,
+                video_r_before.top,
+                video_r_before.right,
+                video_r_before.bottom
+            ),
+            "zooming must not resize or move the native video HWND"
+        );
+    }
+
+    // Pinch-zooming at an off-center cursor shifts focus toward that corner.
+    let rx = px(vp.x + vp.w * 3 / 4);
+    let ry = px(vp.y + vp.h * 3 / 4);
+    app.handle(Event::Wheel(rx, ry, 240, true));
+    assert_eq!(app.video_zoom_pct, 140);
+    assert!(app.video_focus.0 > 0.5 && app.video_focus.1 > 0.5);
+
+    // Dragging right/down while zoomed moves focus left/up (1:1 image drag) without toggling playback.
+    let playing_before = app.playing;
+    let focus_before = app.video_focus;
+    let crop_before_pan = app.applied_video_crop.clone();
+    app.handle(Event::Down(cx, cy));
+    app.handle(Event::Move(cx + px(40), cy + px(30)));
+    app.handle(Event::Up(cx + px(40), cy + px(30)));
+    assert_eq!(app.playing, playing_before);
+    assert!(app.video_focus.0 < focus_before.0 && app.video_focus.1 < focus_before.1);
+    assert_ne!(app.applied_video_crop, crop_before_pan);
+
+    // Simple click while zoomed still toggles playback.
+    app.handle(Event::Down(cx, cy));
+    app.handle(Event::Up(cx, cy));
+    assert_eq!(app.playing, !playing_before);
+    app.handle(Event::Down(cx, cy));
+    app.handle(Event::Up(cx, cy));
+    assert_eq!(app.playing, playing_before);
+
+    // Ctrl+wheel down steps cleanly back to 100% and clamps there.
+    app.handle(Event::Wheel(cx, cy, -600, true));
+    assert_eq!(app.video_zoom_pct, 100);
+    assert_eq!(app.video_focus, (0.5, 0.5));
+    assert_eq!(app.applied_video_crop, Some(None));
+
+    // Zoom in again and verify Ctrl+0 resets back to 100%.
+    app.handle(Event::Wheel(cx, cy, 240, true));
+    assert_eq!(app.video_zoom_pct, 125);
+    app.key(48, true, false);
+    app.draw();
+    assert_eq!(app.video_zoom_pct, 100);
+    assert_eq!(app.video_focus, (0.5, 0.5));
+    assert_eq!(app.applied_video_crop, Some(None));
+    assert!(!app.hits.iter().any(|(_, a)| *a == Act::VideoZoomReset));
 }
 
 fn check_filmstrip_refresh(app: &mut App) {
